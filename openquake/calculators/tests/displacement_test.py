@@ -17,9 +17,14 @@
 # along with OpenQuake. If not, see <http://www.gnu.org/licenses/>.
 
 import os
+import shutil
+import tempfile
 
 import numpy
 
+from openquake.baselib import hdf5
+from openquake.hazardlib import InvalidFile
+from openquake.commonlib import readinput
 from openquake.calculators.export import export
 from openquake.calculators.getters import MapGetter
 from openquake.calculators.tests import CalculatorTestCase
@@ -64,6 +69,88 @@ class DisplacementTestCase(CalculatorTestCase):
         with open(fname2) as f:
             f.readline()  # metadata
             self.assertEqual(f.readline().split(',')[0], 'source_id')
+
+    def test_case_1_investigation_time(self):
+        # as in the classical calculator the curves are probabilities of
+        # exceedance in the investigation time and the maps refer to the
+        # poes in that time, while mean_rates_by_src stays annual: the
+        # 5000-year displacement is the same with 1 and 50 years
+        self.run_calc(case_1.__file__, 'job.ini',
+                      poes=str(-numpy.expm1(-1 / 5000)))
+        dstore = self.calc.datastore
+        curve1 = dstore['hcurves-stats'][0, 0, 0].astype(float)
+        hmap1 = dstore['hmaps-stats'][0, 0, 0]
+        bysrc1 = dstore['mean_rates_by_src'][:]
+        self.assertTrue(0.1 < hmap1[0] < 1.0)  # between two levels
+        annual = -numpy.log1p(-curve1)  # one source, one realization
+        numpy.testing.assert_allclose(bysrc1[0, 0, :, 0], annual, rtol=1e-5)
+        self.run_calc(case_1.__file__, 'job.ini', investigation_time='50',
+                      poes=str(-numpy.expm1(-50 / 5000)))
+        dstore = self.calc.datastore
+        # _rates holds the rates over the investigation time
+        numpy.testing.assert_allclose(
+            dstore['_rates/rate'][:], 50 * annual[dstore['_rates/lid'][:]],
+            rtol=1e-5)
+        numpy.testing.assert_allclose(
+            dstore['hcurves-stats'][0, 0, 0], -numpy.expm1(-50 * annual),
+            rtol=1e-5)
+        # the maps interpolate log(poe) between the levels and the poe in
+        # 50 years, 1 - exp(-50 rate), is not proportional to the rate:
+        # 0.2% here, as in the classical calculator (before, 0 m)
+        numpy.testing.assert_allclose(
+            dstore['hmaps-stats'][0, 0, 0], hmap1, rtol=5e-3)
+        numpy.testing.assert_allclose(
+            dstore['mean_rates_by_src'][:], bysrc1, rtol=1e-6)
+
+    def test_missing_investigation_time(self):
+        params = readinput.get_params(
+            os.path.join(os.path.dirname(case_1.__file__), 'job.ini'))
+        del params['investigation_time']
+        with self.assertRaisesRegex(InvalidFile, 'missing investigation_time'):
+            readinput.get_oqparam(params)
+
+    def run_case_4(self, probs_occur, **params):
+        # case_4 with other probabilities of occurrence of its 3 ruptures
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp)
+        dest = os.path.join(tmp, 'case_4')
+        shutil.copytree(os.path.dirname(case_4.__file__), dest)
+        with hdf5.File(os.path.join(dest, 'ssm.hdf5'), 'r+') as h5:
+            del h5['1/probs_occur']
+            h5['1/probs_occur'] = numpy.array(probs_occur, float)
+        # the source model declares the time of its probabilities, which
+        # must be the investigation time of the job
+        itime = params.get('investigation_time', '1.0')
+        ssm = os.path.join(dest, 'ssm.xml')
+        with open(ssm, encoding='utf-8') as f:
+            text = f.read()
+        with open(ssm, 'w', encoding='utf-8') as f:
+            f.write(text.replace('investigation_time="1.0"',
+                                 'investigation_time="%s"' % itime))
+        self.run_calc(os.path.join(dest, 'job.ini'), 'job.ini', **params)
+        dstore = self.calc.datastore
+        return (dstore['hcurves-rlzs'][0, 0, 0].astype(float),
+                dstore['mean_rates_by_src'][:])
+
+    def test_case_4_inferred_rates_investigation_time(self):
+        # the probabilities of occurrence of a multi-fault source refer to
+        # the investigation time: the same source over 50 years gives the
+        # same annual rates, and the 50-year curve of the annual ones
+        p0 = numpy.array([.8, .7, .9])
+        curve1, by_src1 = self.run_case_4(numpy.c_[p0, 1 - p0],
+                                          infer_occur_rates='true')
+        # the annual rate at 1 m: sum of -ln(P0) P(SR | m) P(D > 1 m | m, x/L)
+        # over the two surface-reaching ruptures, integrated independently
+        numpy.testing.assert_allclose(by_src1[0, 0, -1, 0], 0.011610875,
+                                      rtol=1e-6)
+        p50 = p0 ** 50
+        curve50, by_src50 = self.run_case_4(
+            numpy.c_[p50, 1 - p50], infer_occur_rates='true',
+            investigation_time='50')
+        numpy.testing.assert_allclose(by_src50, by_src1, rtol=1e-6)
+        annual = -numpy.log1p(-curve1)
+        numpy.testing.assert_allclose(
+            curve50, -numpy.expm1(-50 * annual), rtol=1e-5)
 
     def test_case_2(self):
         # map mode: a region grid with a return period
